@@ -1,0 +1,252 @@
+// multibit_trie_search.cu
+#include <iostream>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <cstring>   // memset
+#include <cstdlib>   // atoi, strtoul
+using namespace std;
+
+// Convert decimal string to unsigned long (safe integer math)
+unsigned long convert_to_ulong(const string &a) {
+    unsigned long out = 0;
+    for (char c : a) {
+        if (c >= '0' && c <= '9') {
+            out = out * 10UL + (unsigned long)(c - '0');
+        }
+    }
+    return out;
+}
+
+// Compute the multibit-trie index from a bit-string chunked 2-by-2 (left to right)
+// Mapping per original code:
+// "00" -> 1, "01" -> 2, "10" -> 3, "11" -> 4
+// Single remaining bit: "0" -> 1, "1" -> 3
+unsigned int compute_index_from_bits(const string &bits) {
+    unsigned int idx = 0;
+    const int len = (int)bits.size();
+    for (int k = 0; k < len; k += 2) {
+        if (k + 1 < len) {
+            // two-bit chunk
+            char b0 = bits[k], b1 = bits[k + 1];
+            if (b0 == '0' && b1 == '0') idx = 4 * idx + 1;
+            else if (b0 == '0' && b1 == '1') idx = 4 * idx + 2;
+            else if (b0 == '1' && b1 == '0') idx = 4 * idx + 3;
+            else if (b0 == '1' && b1 == '1') idx = 4 * idx + 4;
+        } else {
+            // single final bit
+            char b0 = bits[k];
+            if (b0 == '0') idx = 4 * idx + 1;
+            else idx = 4 * idx + 3;
+        }
+    }
+    return idx;
+}
+
+// Device kernel: each thread handles one length L (8..16)
+__global__ void search_kernel(int *d_length,
+                              unsigned long *d_len8,  unsigned long *d_len9,  unsigned long *d_len10,
+                              unsigned long *d_len11, unsigned long *d_len12, unsigned long *d_len13,
+                              unsigned long *d_len14, unsigned long *d_len15, unsigned long *d_len16,
+                              unsigned long *d_out, const char *d_search_bits, int search_len)
+{
+    int t = threadIdx.x; // we'll launch at least 17 threads and use 8..16
+    if (t < 8 || t > 16) return;
+
+    // compute `j` same way host does for first `t` bits of d_search_bits (t = length)
+    unsigned int j = 0;
+    for (int k = 0; k < t; k += 2) {
+        if (k + 1 < t) {
+            char b0 = d_search_bits[k], b1 = d_search_bits[k+1];
+            if (b0=='0' && b1=='0') j = 4*j + 1;
+            else if (b0=='0' && b1=='1') j = 4*j + 2;
+            else if (b0=='1' && b1=='0') j = 4*j + 3;
+            else if (b0=='1' && b1=='1') j = 4*j + 4;
+        } else {
+            char b0 = d_search_bits[k];
+            if (b0=='0') j = 4*j + 1;
+            else j = 4*j + 3;
+        }
+    }
+
+    // check corresponding length table
+    if (t == 8) {
+        if (d_len8[j] != 0) d_out[t] = d_len8[j];
+    } else if (t == 9) {
+        if (d_len9[j] != 0) d_out[t] = d_len9[j];
+    } else if (t == 10) {
+        if (d_len10[j] != 0) d_out[t] = d_len10[j];
+    } else if (t == 11) {
+        if (d_len11[j] != 0) d_out[t] = d_len11[j];
+    } else if (t == 12) {
+        if (d_len12[j] != 0) d_out[t] = d_len12[j];
+    } else if (t == 13) {
+        if (d_len13[j] != 0) d_out[t] = d_len13[j];
+    } else if (t == 14) {
+        if (d_len14[j] != 0) d_out[t] = d_len14[j];
+    } else if (t == 15) {
+        if (d_len15[j] != 0) d_out[t] = d_len15[j];
+    } else if (t == 16) {
+        if (d_len16[j] != 0) d_out[t] = d_len16[j];
+    }
+}
+
+int main() {
+    // arrays sizes per your original code (keep same sizes)
+    const size_t SZ8  = 341;
+    const size_t SZ9  = 1365;
+    const size_t SZ10 = 1365;
+    const size_t SZ11 = 5461;
+    const size_t SZ12 = 5461;
+    const size_t SZ13 = 21845;
+    const size_t SZ14 = 21845;
+    const size_t SZ15 = 87381;
+    const size_t SZ16 = 87381;
+
+    // host arrays (initialized to zero)
+    unsigned long *h_len8  = new unsigned long[SZ8];  memset(h_len8,  0, SZ8  * sizeof(unsigned long));
+    unsigned long *h_len9  = new unsigned long[SZ9];  memset(h_len9,  0, SZ9  * sizeof(unsigned long));
+    unsigned long *h_len10 = new unsigned long[SZ10]; memset(h_len10, 0, SZ10 * sizeof(unsigned long));
+    unsigned long *h_len11 = new unsigned long[SZ11]; memset(h_len11, 0, SZ11 * sizeof(unsigned long));
+    unsigned long *h_len12 = new unsigned long[SZ12]; memset(h_len12, 0, SZ12 * sizeof(unsigned long));
+    unsigned long *h_len13 = new unsigned long[SZ13]; memset(h_len13, 0, SZ13 * sizeof(unsigned long));
+    unsigned long *h_len14 = new unsigned long[SZ14]; memset(h_len14, 0, SZ14 * sizeof(unsigned long));
+    unsigned long *h_len15 = new unsigned long[SZ15]; memset(h_len15, 0, SZ15 * sizeof(unsigned long));
+    unsigned long *h_len16 = new unsigned long[SZ16]; memset(h_len16, 0, SZ16 * sizeof(unsigned long));
+
+    // counters for how many entries per length
+    int h_length_counts[33]; memset(h_length_counts, 0, sizeof(h_length_counts));
+
+    // Example: 32-bit search bits (destination ip bit string)
+    // NOTE: change this to the actual 32-bit destination you want to search
+    char h_search_bits[33] = "11001011110010111100001101001111";
+    int search_len = (int)strlen(h_search_bits);
+
+    // Read input file lines (assumed format: <bit-string> <next-hop-number>)
+    // Example lines:
+    // 11001011 1234
+    // 1100101111 4321
+    ifstream infile("input.txt");
+    if (!infile.is_open()) {
+        cerr << "Failed to open input.txt\n";
+        return 1;
+    }
+
+    string bitstr;
+    string nextHopStr;
+    unsigned long nextHop;
+    while (infile >> bitstr >> nextHopStr) {
+        nextHop = convert_to_ulong(nextHopStr);
+        int len = (int)bitstr.size();
+        if (len < 1 || len > 32) {
+            // skip invalid
+            continue;
+        }
+
+        unsigned int index = compute_index_from_bits(bitstr);
+
+        // store into appropriate table if length between 8 and 16
+        if (len == 8 && index < SZ8) {
+            h_len8[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 9 && index < SZ9) {
+            h_len9[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 10 && index < SZ10) {
+            h_len10[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 11 && index < SZ11) {
+            h_len11[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 12 && index < SZ12) {
+            h_len12[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 13 && index < SZ13) {
+            h_len13[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 14 && index < SZ14) {
+            h_len14[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 15 && index < SZ15) {
+            h_len15[index] = nextHop;
+            h_length_counts[len]++;
+        } else if (len == 16 && index < SZ16) {
+            h_len16[index] = nextHop;
+            h_length_counts[len]++;
+        } else {
+            // lengths outside 8..16 can be tracked in h_length_counts or stored in other structures
+            h_length_counts[len]++;
+        }
+    }
+    infile.close();
+
+    // allocate device memory and copy
+    int *d_length_counts = nullptr;
+    unsigned long *d_len8=nullptr, *d_len9=nullptr, *d_len10=nullptr, *d_len11=nullptr, *d_len12=nullptr;
+    unsigned long *d_len13=nullptr, *d_len14=nullptr, *d_len15=nullptr, *d_len16=nullptr;
+    unsigned long *d_out=nullptr;
+    char *d_search_bits=nullptr;
+
+    cudaMalloc((void**)&d_length_counts, 33 * sizeof(int));
+    cudaMalloc((void**)&d_len8,  SZ8  * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len9,  SZ9  * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len10, SZ10 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len11, SZ11 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len12, SZ12 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len13, SZ13 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len14, SZ14 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len15, SZ15 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_len16, SZ16 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_out, 33 * sizeof(unsigned long));
+    cudaMalloc((void**)&d_search_bits, 33 * sizeof(char));
+
+    // copy host -> device
+    cudaMemcpy(d_length_counts, h_length_counts, 33 * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len8,  h_len8,  SZ8  * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len9,  h_len9,  SZ9  * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len10, h_len10, SZ10 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len11, h_len11, SZ11 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len12, h_len12, SZ12 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len13, h_len13, SZ13 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len14, h_len14, SZ14 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len15, h_len15, SZ15 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_len16, h_len16, SZ16 * sizeof(unsigned long), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_search_bits, h_search_bits, 33 * sizeof(char), cudaMemcpyHostToDevice);
+    cudaMemset(d_out, 0, 33 * sizeof(unsigned long));
+
+    // Launch kernel: use 1 block, threads >= 17 so threadIdx.x in 0..16 available
+    const int threads = 17; // we will use indices 0..16 (we care about 8..16)
+    search_kernel<<<1, threads>>>(d_length_counts,
+                                  d_len8, d_len9, d_len10, d_len11, d_len12, d_len13,
+                                  d_len14, d_len15, d_len16,
+                                  d_out, d_search_bits, search_len);
+
+    // copy results back
+    unsigned long h_out[33]; memset(h_out, 0, sizeof(h_out));
+    cudaMemcpy(h_out, d_out, 33 * sizeof(unsigned long), cudaMemcpyDeviceToHost);
+
+    // print longest prefix matches: prefer longer length (16 down to 8)
+    bool foundAny = false;
+    for (int L = 16; L >= 8; --L) {
+        if (h_out[L] != 0) {
+            cout << "Matched length " << L << " -> next hop: " << h_out[L] << "\n";
+            foundAny = true;
+            break; // longest match found (stop at first/longest)
+        }
+    }
+    if (!foundAny) {
+        cout << "No matching prefix in lengths 8..16.\n";
+    }
+
+    // free device memory
+    cudaFree(d_length_counts);
+    cudaFree(d_len8); cudaFree(d_len9); cudaFree(d_len10); cudaFree(d_len11); cudaFree(d_len12);
+    cudaFree(d_len13); cudaFree(d_len14); cudaFree(d_len15); cudaFree(d_len16);
+    cudaFree(d_out); cudaFree(d_search_bits);
+
+    // free host memory
+    delete[] h_len8; delete[] h_len9; delete[] h_len10; delete[] h_len11; delete[] h_len12;
+    delete[] h_len13; delete[] h_len14; delete[] h_len15; delete[] h_len16;
+
+    return 0;
+}
